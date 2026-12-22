@@ -1211,6 +1211,46 @@ function calculatePictureRail(drawingLength, curtainBox, location) {
         ok: spare >= 0 && spare < 100 && fixtures.length > 0 && hangers.length > 0,
     };
 }
+// 저장목록 기준 가나구: 목록 전체를 2가지(부족하면 3가지) 길이로 통일한다
+const PR_LIST_MAX_GAP = 200; // 2가지 길이로 한도보다 이만큼 넘게 짧아지는 건이 있으면 3가지를 쓴다
+// 한도와의 차이² + 두 가나구의 길이 차이² (작을수록 좋음 = 목록 평균에 가까움)
+const prHangerCost = (limit, sum, spread) => (limit - sum) ** 2 + spread ** 2;
+const prPickHangers = (lengths, limit) => prBestCombo(lengths, 2, limit, (sum, n, spread) => 1 / (1 + prHangerCost(limit, sum, spread)));
+function planListHangers(saved) {
+    const limits = saved.map(v => calculatePictureRail(v.drawingLength, v.curtainBox, v.location).hangerLimit).filter(l => l >= PR_HANGER_LENGTHS[0]);
+    if (limits.length === 0) return [];
+    const gapOf = (combo, limit) => limit - combo.reduce((a, b) => a + b, 0);
+    const bestSet = (size) => {
+        let best = null, bestCost = Infinity;
+        const walk = (start, set) => {
+            if (set.length === size) {
+                const cost = limits.reduce((acc, limit) => {
+                    const c = prPickHangers(set, limit);
+                    return acc + prHangerCost(limit, limit - gapOf(c, limit), c.length ? c[0] - c[c.length - 1] : 0);
+                }, 0);
+                if (cost < bestCost) { bestCost = cost; best = set; }
+                return;
+            }
+            for (let i = start; i < PR_HANGER_LENGTHS.length; i++) walk(i + 1, set.concat(PR_HANGER_LENGTHS[i]));
+        };
+        walk(0, []);
+        return best;
+    };
+    let set = bestSet(2);
+    if (limits.some(l => gapOf(prPickHangers(set, l), l) > PR_LIST_MAX_GAP)) set = bestSet(3);
+    const used = new Set(limits.flatMap(l => prPickHangers(set, l)));
+    return set.filter(len => used.has(len));
+}
+// 목록에 있는 치수면 가나구를 목록 기준 길이로 바꾼다. 목록 길이가 모두 한도보다 길면 개별 산출을 그대로 둔다
+function calculateWithList(v, saved, listHangers) {
+    const r = calculatePictureRail(v.drawingLength, v.curtainBox, v.location);
+    const inList = saved.some(s => s.drawingLength === v.drawingLength && s.curtainBox === v.curtainBox && s.location === v.location);
+    const hangers = inList ? prPickHangers(listHangers, r.hangerLimit) : [];
+    return hangers.length === 0 ? { ...r, inList, fromList: false } : { ...r, inList, fromList: true, hangers, hangerSum: hangers.reduce((a, b) => a + b, 0) };
+}
+function loadSavedSlots(storageKey) {
+    try { return JSON.parse(localStorage.getItem(storageKey)) || []; } catch (e) { return []; }
+}
 // 저장목록 표(report)를 엑셀 한 장으로 내보낸다
 function exportReportToExcel(report) {
     if (typeof XLSX === 'undefined') { alert('엑셀 라이브러리(XLSX)가 로드되지 않았습니다.'); return; }
@@ -1250,17 +1290,16 @@ function printReport(report) {
 // - [임시저장] 1번 누르면 지금 값 저장, 저장된 상태에서 한 번 더 누르면 삭제 모드(− 표시), 다시 누르면 삭제 모드 해제
 // - [기본 타입] 기본 타입 목록으로 전환
 // - [저장목록] 임시저장 목록을 체크해서 엑셀 출력 / 인쇄
-function SavedSlotsBar({ storageKey, current, presets, describe, onLoad, report }) {
+function SavedSlotsBar({ storageKey, current, presets, describe, onLoad, report, onSlotsChange }) {
     const h = React.createElement;
     const [mode, setMode] = useState('saved');
     const [deleting, setDeleting] = useState(false);
     const [listOpen, setListOpen] = useState(false);
     const [checked, setChecked] = useState([]);
-    const [slots, setSlots] = useState(() => {
-        try { return JSON.parse(localStorage.getItem(storageKey)) || []; } catch (e) { return []; }
-    });
+    const [slots, setSlots] = useState(() => loadSavedSlots(storageKey));
     const persist = (next) => {
         setSlots(next);
+        if (onSlotsChange) onSlotsChange(next);
         try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch (e) { alert('이 브라우저에서는 임시저장을 쓸 수 없습니다.'); }
     };
     const isActive = (v) => Object.keys(v).every(k => v[k] === current[k]);
@@ -1330,7 +1369,9 @@ function SavedSlotsBar({ storageKey, current, presets, describe, onLoad, report 
 }
 function exportPictureRailToExcel(pr) {
     if (typeof XLSX === 'undefined') { alert('엑셀 라이브러리(XLSX)가 로드되지 않았습니다.'); return; }
-    const r = calculatePictureRail(pr.drawingLength, pr.curtainBox, pr.location);
+    const saved = loadSavedSlots('wc_saved_picture');
+    const listHangers = planListHangers(saved);
+    const r = calculateWithList(pr, saved, listHangers);
     const today = new Date().toISOString().slice(0, 10);
     const f = r.fixtures.map(x => x.length);
     const s = [
@@ -1350,6 +1391,7 @@ function exportPictureRailToExcel(pr) {
         ['순서', '가나구 길이(mm)'],
         ...r.hangers.map((x, i) => [i + 1, x]),
         ['합계', r.hangerSum],
+        ['기준', r.fromList ? `저장목록 ${saved.length}건 공통 길이 (${listHangers.join(' / ')})` : '개별 산출'],
         [],
         ['■ 설치 기준'],
         ['등박스 사이즈 105 x 100, 인입선은 등박스 시작(안방쪽)점에서 70mm 지점'],
@@ -1370,7 +1412,12 @@ function PictureRailCalc({ pr, setPr, onExport }) {
     const setField = (key) => (value) => setPr(prev => ({ ...prev, [key]: value }));
     const setSiteName = setField('siteName'), setUnitType = setField('unitType'), setLocation = setField('location');
     const setDrawingLength = setField('drawingLength'), setCurtainBox = setField('curtainBox');
-    const r = useMemo(() => calculatePictureRail(drawingLength, curtainBox, location), [drawingLength, curtainBox, location]);
+    const [saved, setSaved] = useState(() => loadSavedSlots('wc_saved_picture'));
+    const listHangers = useMemo(() => planListHangers(saved), [saved]);
+    const listRows = useMemo(() => saved.map(v => ({ v, x: calculateWithList(v, saved, listHangers) })), [saved, listHangers]);
+    const listAvg = Math.round(listRows.reduce((a, { x }) => a + x.fixtureSum, 0) / Math.max(1, listRows.length));
+    const r = useMemo(() => calculateWithList({ drawingLength, curtainBox, location }, saved, listHangers), [drawingLength, curtainBox, location, saved, listHangers]);
+    const describeSlot = (v) => [v.siteName, `${v.unitType} (${v.drawingLength}${v.curtainBox != null ? ` / 커튼 ${v.curtainBox}` : ''})`, v.location].filter(Boolean).join(' · ');
     const num = (v) => Math.max(0, parseInt(v) || 0);
     const inputCls = "w-full px-3 py-2.5 text-lg font-black text-slate-900 border-2 rounded-xl focus:border-indigo-600 focus:outline-none bg-white";
     const card = (label, value, sub, color) => h("div", { className: "bg-white rounded-2xl p-4 border border-slate-200 shadow-sm" },
@@ -1389,13 +1436,13 @@ function PictureRailCalc({ pr, setPr, onExport }) {
                     h(SavedSlotsBar, {
                         storageKey: 'wc_saved_picture', current: pr,
                         presets: PR_PRESETS.map(p => ({ unitType: p.type, drawingLength: p.d })),
-                        describe: (v) => [v.siteName, `${v.unitType} (${v.drawingLength}${v.curtainBox != null ? ` / 커튼 ${v.curtainBox}` : ''})`, v.location].filter(Boolean).join(' · '),
+                        describe: describeSlot, onSlotsChange: setSaved,
                         onLoad: (v) => setPr(prev => ({ ...prev, ...v })),
                         report: (entries) => ({
                             title: '픽처레일 임시저장 모음',
                             header: ['No', '현장명', '타입', '위치', '도면치수', '커튼박스', '등박스', 'E.C(좌)', '1st', '2nd', '3rd', '4th', 'E.C(우)', '총길이', '여유', '등기구 구성', '가나구 구성', '발주 치수', '검증'],
                             rows: entries.map((v, i) => {
-                                const x = calculatePictureRail(v.drawingLength, v.curtainBox, v.location);
+                                const x = calculateWithList(v, saved, listHangers);
                                 const f = x.fixtures.map(y => y.length);
                                 return [i + 1, v.siteName || '-', v.unitType, v.location, x.drawingLength, x.curtainBox, x.boxLength, x.ec.left,
                                     f[0] || '', f[1] || '', f[2] || '', f[3] || '', x.ec.right, x.totalLength, x.spare, f.join('+'), x.hangers.join('+'), x.fixtureSum, x.ok ? 'OK' : '확인'];
@@ -1434,7 +1481,18 @@ function PictureRailCalc({ pr, setPr, onExport }) {
                 h("h3", { className: "text-sm font-bold text-slate-900 mb-3" }, "가나구 구성"),
                 r.hangers.length === 0 ? h("p", { className: "text-sm text-rose-600" }, "가능한 가나구 조합이 없습니다.") :
                     h("div", { className: "text-2xl font-black font-mono text-slate-800" }, r.hangers.join(" + "), h("span", { className: "text-xs font-normal text-slate-400 ml-2" }, `= ${r.hangerSum} mm`)),
-                h("p", { className: "mt-2 text-xs text-slate-500" }, `한도 ${r.hangerLimit}mm (총길이 - ${PR_HANGER_MARGIN}) · 등박스 센터 기준 1~2개 설치`))),
+                h("p", { className: "mt-2 text-xs text-slate-500" }, `한도 ${r.hangerLimit}mm (총길이 - ${PR_HANGER_MARGIN}) · 등박스 센터 기준 1~2개 설치`),
+                h("p", { className: "mt-2 text-xs text-slate-500" }, r.fromList ? "저장목록 공통 길이로 산출했습니다." : r.inList ? "저장목록 공통 길이가 한도보다 길어 개별 산출했습니다." : "개별 산출입니다. 임시저장하면 저장목록 공통 길이로 산출됩니다."))),
+        listRows.length > 0 && h("div", { className: "bg-white rounded-2xl p-4 sm:p-5 shadow-sm border border-slate-200" },
+            h("h3", { className: "text-sm font-bold text-slate-900 mb-3" }, `저장목록 기준 가나구 (${listRows.length}건)`),
+            h("div", { className: "text-2xl font-black font-mono text-slate-800" }, listHangers.length ? listHangers.join(" / ") : "-", h("span", { className: "text-xs font-normal text-slate-400 ml-2" }, `mm · ${listHangers.length}가지`)),
+            h("p", { className: "mt-2 text-xs text-slate-500" }, `등기구 평균 ${listAvg}mm · 목록 전체에 가장 잘 맞는 2가지 길이로 산출하고, 한도보다 ${PR_LIST_MAX_GAP}mm 넘게 짧은 건이 있으면 3가지로 늘립니다.`),
+            h("div", { className: "overflow-x-auto" }, h("table", { className: "w-full text-sm" },
+                h("thead", null, h("tr", { className: "text-xs text-slate-500 border-b" }, h("th", { className: "text-left py-1" }, "저장 내역"), h("th", { className: "text-right" }, "등기구 합"), h("th", { className: "text-right" }, "가나구 한도"), h("th", { className: "text-right" }, "가나구 구성"), h("th", { className: "text-right" }, "한도 차이"))),
+                h("tbody", null, listRows.map(({ v, x }, i) => h("tr", { key: i, className: "border-b border-slate-100 font-mono" },
+                    h("td", { className: "py-1.5" }, describeSlot(v)), h("td", { className: "text-right" }, x.fixtureSum), h("td", { className: "text-right" }, x.hangerLimit),
+                    h("td", { className: "text-right font-bold" }, x.hangers.length ? x.hangers.join(" + ") + (x.fromList ? "" : " (개별)") : "조합 없음"),
+                    h("td", { className: "text-right" }, x.hangers.length ? x.hangerLimit - x.hangerSum : "-"))))))),
         h("div", { className: "bg-white rounded-2xl p-4 sm:p-6 shadow-sm border border-slate-200 space-y-3" },
             h("h3", { className: "text-sm sm:text-base font-bold text-slate-900" }, "픽처레일 배치도"),
             h("div", { className: "flex h-12 rounded-lg overflow-hidden border border-slate-300 text-[10px] font-bold text-white" },
